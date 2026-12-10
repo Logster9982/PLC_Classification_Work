@@ -1,4 +1,4 @@
-# Prerequisets
+# Prerequisites
 
 - Wireshark with TShark installed
 - Custom Wireshark plugin to allow parsing Modbus Traffic (`%APPDATA%\Wireshark\plugins` on Windows, `~/.local/lib/wireshark/plugins` on Linux, `/Applications/Wireshark.app/Contents/PlugIns/wireshark` on MacOS)
