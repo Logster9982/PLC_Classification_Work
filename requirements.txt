@@ -1,0 +1,8 @@
+pyshark
+pandas
+hdbscan
+scikit-learn
+matplotlib
+seaborn
+requests
+google-genai
