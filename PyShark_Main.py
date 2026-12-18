@@ -2,6 +2,7 @@ import os
 import math
 import runpy
 
+import numpy as np
 import pyshark
 import pandas as pd
 import hdbscan
@@ -87,7 +88,7 @@ def scan(data):
     ## <TESTING>: Added TCP Options ##
     df = pd.DataFrame(data, columns=[
                       'Packet_Num', 'Stream_ID', 'IAT', 'Time_in_Stream', 'Length',
-                      'Direction', 'TCP_Flags', 'Entropy', 'Payload_Bytes', 'TCP_Options'])
+                      'Direction', 'TCP_Flags', 'Entropy', 'Payload_Bytes'])  # , 'TCP_Options'])
 
     scaler = StandardScaler()
 
@@ -97,14 +98,14 @@ def scan(data):
     # scaled_features = scaler.fit_transform(features_to_cluster)
 
     ## <TESTING SPACE> ##
-    # TO-DO: (1) Add TCP flags as feature for clustering, (2) Add payload length (or ratio) as feature for clustering
+    # TO-DO: (1) Add TCP flags as feature for clustering, (2) Add payload length (or ratio) as feature for clustering (3) Add IAT as feature for clustering
 
     ## Direction flip ratio over payloads with actual data (Payload_Rolling_Flip_Ratio) ##
     df.sort_values(by=['Stream_ID', 'Packet_Num'], inplace=True)  # Ensure packets are sorted by Stream_ID and Packet_Num
     df.reset_index(drop=True, inplace=True)  # Reset index after sorting
 
     # Detect flips within each Stream_ID group (1 for flip, 0 for no flip)
-    payload_df = df[df['Payload_Bytes'] > 0].copy()  # Filter out packets with no payload
+    payload_df = df[df['Length'] > 0].copy()  # Filter out packets with no payload
     payload_df['Is_Flip'] = (
         payload_df.groupby('Stream_ID')['Direction'].transform(lambda x: x.ne(x.shift())).astype(int)
     )
@@ -121,18 +122,61 @@ def scan(data):
     df['Payload_Rolling_Flip_Ratio'] = payload_df['Flip_Ratio']
     df['Payload_Rolling_Flip_Ratio'] = df.groupby('Stream_ID')['Payload_Rolling_Flip_Ratio'].ffill().fillna(0)
 
-    # Group by TCP flags
+    ## Compute each stream's PSH flag ratio only for packets carrying payload ##
+    payload_df['Flag_is_PSH'] = ((payload_df['TCP_Flags'] & 8) > 0).astype(int)
+    payload_df['Payload_PSH_Ratio'] = payload_df.groupby('Stream_ID')['Flag_is_PSH'].transform('mean')
 
-    # Group by packet length
+    df['Payload_PSH_Ratio'] = payload_df['Payload_PSH_Ratio']
+    df['Payload_PSH_Ratio'] = df.groupby('Stream_ID')['Payload_PSH_Ratio'].bfill().ffill().fillna(0)
 
+    ## Calculate log-length and symmetric length ratio relative to the previous payload packet per stream ##
+    # Log-scale raw length to make clustering more effective (compresses packet-lengths to make them ordered on magnitude) #
+    df['Log_Length'] = np.log1p(df['Length'])
+    payload_df['Log_Length'] = df['Log_Length']
+
+    payload_df['Length_Ratio'] = (
+        payload_df['Length'] / payload_df.groupby('Stream_ID')['Length'].shift(1)
+    ).fillna(1)  # Fill NaN for first packet in stream with ratio of 1
+    df['Length_Ratio'] = payload_df['Length_Ratio']
+    df['Length_Ratio'] = df.groupby('Stream_ID')['Length_Ratio'].bfill().ffill().fillna(1)
+
+    # Symmetric log-scale length ratio to compress extreme spikes while preserving the order of magnitude for clustering
+    df['Log_Length_Ratio'] = np.log(df['Length_Ratio']).fillna(0)  # Fill NaN with 0 for first packet in stream
+    
+    # Use absolute log length ratio so request/response size swings don't split pairs apart
+    df['Abs_Log_Length_Ratio'] = df['Log_Length_Ratio'].abs()
+
+    ## Conversational burst detection (reset bursts when packet IAT > 20ms) ##
+    payload_df['New_Burst'] = (payload_df['IAT'] > 0.02).astype(int)
+    payload_df['Burst_ID'] = payload_df.groupby('Stream_ID')['New_Burst'].cumsum() # Every time a new burst occurs, Burst_ID increments by 1
+
+    payload_df['Burst_Mean_Log_Len'] = payload_df.groupby(['Stream_ID', 'Burst_ID'])['Log_Length'].transform('mean')
+    # Login/authentication burst gets low burst mean length, while PLC polling bursts get higher burst mean lengths. Fill NaN values with 0 for packets that don't belong to any burst.
+    df['Burst_Mean_Log_Len'] = payload_df['Burst_Mean_Log_Len']
+    df['Burst_Mean_Log_Len'] = df.groupby('Stream_ID')['Burst_Mean_Log_Len'].bfill().ffill().fillna(0)
+
+    payload_df['Is_Initial_Burst'] = (payload_df['Burst_ID'] <= 1).astype(int)
+    # Authentication bursts are usually the first bursts in a stream (immediately following TCP 3-way handshake), so we can use this feature to help identify authentication traffic.
+    # Fill NaN values with 1 for packets that don't belong to any burst.
+    df['Is_Initial_Burst'] = payload_df['Is_Initial_Burst']
+    df['Is_Initial_Burst'] = df.groupby('Stream_ID')['Is_Initial_Burst'].ffill().fillna(1)
+
+    ## Calculate rolling IAT mean over a window of 4 packets ##
+    # Log-scale IAT (in ms) to compress extreme idle spikes while preserving the order of magnitude for clustering
+    df['Log_IAT'] = np.log1p(df['IAT'] * 1000)  # Convert seconds to milliseconds before log-scaling
+    df['Rolling_Log_IAT'] = df.groupby('Stream_ID')['Log_IAT'].transform(
+        lambda x: x.rolling(window=4, min_periods=1).mean()
+    ).fillna(0)
     ## <TESTING SPACE> ##
 
+    ## <TESTING>: Cluster on structural, directional, and burst features instead of just entropy
+    features_to_cluster = df[['Payload_Rolling_Flip_Ratio', 'Abs_Log_Length_Ratio', 'Is_Initial_Burst', 'Burst_Mean_Log_Len', 'Log_Length', 'Rolling_Log_IAT']]
+    scaled_features = scaler.fit_transform(features_to_cluster)
 
-    # # TESTING: What if we cluster on direction flip rate in stream, TCP Flags? #
-    # features_to_cluster = df[['Length', 'Direction', 'IAT']]
-    # scaled_features = scaler.fit_transform(features_to_cluster)
-
-    clusterer = hdbscan.HDBSCAN(min_cluster_size=3, metric='euclidean')
+    ## <TESTING> (HDBSCAN using min_cluster_size = 12 and min_samples = 4, and cluster_selection_method = 'eom') ##
+    # Using Excess of Mass (EOM) method for cluster selection to keep authentication messages together while separating out polling bursts and other traffic
+    # REVERT: clusterer = hdbscan.HDBSCAN(min_cluster_size=3, metric='euclidean')
+    clusterer = hdbscan.HDBSCAN(min_cluster_size=12, min_samples=4, metric='euclidean', cluster_selection_method='eom')
     df['Cluster_Label'] = clusterer.fit_predict(scaled_features)
 
     length_find(df)
@@ -316,12 +360,25 @@ def capture_pcap():
         "PLC_Classification_Work\\onlylogin.pcapng", eventloop=loop)
 
     m1_packets = []
-    prev_time = None
+
+    
+    ## <TESTING (COMMENTED OUT)> ##
+    # prev_time = None
+    ## <TESTING (COMMENTED OUT)> ##
+
     stream_start_times = {}  # Dictionary to track when each TCP stream begins
+
+    ## <TESTING> ##
+    stream_prev_times = {}  # Dictionary to track previous packet time for each stream
+    stream_client_ip = {}    # Tracks initiator IP per stream (supports multiple PLCs)
+
+    ## <TESTING> ##
+    
     counter = 0
 
     ## <TESTING> ##
-    options = None
+    # options = None
+    ## <TESTING> ##
 
     for packet in capture:
         try:
@@ -337,8 +394,8 @@ def capture_pcap():
 
                 ## <TESTING> ##
                 # What if we got the TCP header options...
-                if hasattr(packet.tcp, 'options'):
-                    options = packet.tcp.options
+                # if hasattr(packet.tcp, 'options'):
+                #     options = packet.tcp.options
 
                 #...and checked them for TCP Authentication Option?
 
@@ -365,22 +422,47 @@ def capture_pcap():
             time_in_stream = current_time - \
                 stream_start_times[unique_stream_key]
 
+            ## <TESTING> ##
+            # --- FEATURE 1.5: Per-Stream IAT ---
+            if unique_stream_key in stream_prev_times:
+                iat = current_time - stream_prev_times[unique_stream_key]
+            else:
+                iat = 0.0
+            stream_prev_times[unique_stream_key] = current_time
+            ## <TESTING> ##
+
             # --- FEATURE 2: Payload Entropy ---
             entropy = calculate_entropy(payload_hex)
 
+
+            ## <TESTING (COMMENTED OUT)> ##
             # Original Features
-            iat = 0.0 if prev_time is None else current_time - prev_time
-            prev_time = current_time
+            # iat = 0.0 if prev_time is None else current_time - prev_time
+            # prev_time = current_time
+            ## <TESTING (COMMENTED OUT)> ##
 
             # Calculate payload length in bytes
             length = len(payload_hex.replace(':', '')) // 2
 
-            direction = 1 if packet.ip.dst == PLC_IP else -1
+            ## <TESTING> ##
+            # --- FEATURE 3: Dynamic Direction: Supporting multiple PLCs ---
+            # 1 = Client -> Server (PLC)
+            # 0 = Server (PLC) -> Client
+            # Assuming the first packet in a stream is always from the client to the server, we can track the initiator IP for each stream.
+            if unique_stream_key not in stream_client_ip:
+                stream_client_ip[unique_stream_key] = packet.ip.src
+            direction = 1 if packet.ip.src == stream_client_ip[unique_stream_key] else 0
+
+            ## <TESTING> ##
+
+            ## <TESTING (COMMENTED OUT)> ##
+            # direction = 1 if packet.ip.dst == PLC_IP else -1
+            ## <TESTING (COMMENTED OUT)> ##
 
             # Append the data using the unique stream key instead of the raw integer
             ## <TESTING>: Adding options to the packet info ##
             m1_packets.append(
-                [counter, unique_stream_key, iat, time_in_stream, length, direction, flags, entropy, payload_hex]) # options
+                [counter, unique_stream_key, iat, time_in_stream, length, direction, flags, entropy, payload_hex]) # options])
 
         except AttributeError:
             continue
