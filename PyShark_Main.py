@@ -6,7 +6,7 @@ import numpy as np
 import pyshark
 import pandas as pd
 import hdbscan
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import MinMaxScaler, RobustScaler, StandardScaler
 import asyncio
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -90,7 +90,8 @@ def scan(data):
                       'Packet_Num', 'Stream_ID', 'IAT', 'Time_in_Stream', 'Length',
                       'Direction', 'TCP_Flags', 'Entropy', 'Payload_Bytes'])  # , 'TCP_Options'])
 
-    scaler = StandardScaler()
+    ## Revert: scaler = StandardScalar()
+    scaler = RobustScaler()
 
     ## <REVERT TO IF NEEDED> ##
     # 2a. Cluster ONLY on entropy.
@@ -98,8 +99,6 @@ def scan(data):
     # scaled_features = scaler.fit_transform(features_to_cluster)
 
     ## <TESTING SPACE> ##
-    # TO-DO: (1) Add TCP flags as feature for clustering, (2) Add payload length (or ratio) as feature for clustering (3) Add IAT as feature for clustering
-
     ## Direction flip ratio over payloads with actual data (Payload_Rolling_Flip_Ratio) ##
     df.sort_values(by=['Stream_ID', 'Packet_Num'], inplace=True)  # Ensure packets are sorted by Stream_ID and Packet_Num
     df.reset_index(drop=True, inplace=True)  # Reset index after sorting
@@ -146,14 +145,14 @@ def scan(data):
     # Use absolute log length ratio so request/response size swings don't split pairs apart
     df['Abs_Log_Length_Ratio'] = df['Log_Length_Ratio'].abs()
 
-    ## Conversational burst detection (reset bursts when packet IAT > 20ms) ##
-    payload_df['New_Burst'] = (payload_df['IAT'] > 0.02).astype(int)
+    ## Conversational burst detection (reset bursts when packet IAT > 50ms) ##
+    payload_df['New_Burst'] = (payload_df['IAT'] > 0.05).astype(int)
     payload_df['Burst_ID'] = payload_df.groupby('Stream_ID')['New_Burst'].cumsum() # Every time a new burst occurs, Burst_ID increments by 1
 
-    payload_df['Burst_Mean_Log_Len'] = payload_df.groupby(['Stream_ID', 'Burst_ID'])['Log_Length'].transform('mean')
+    payload_df['Burst_Mean_Log_Length'] = payload_df.groupby(['Stream_ID', 'Burst_ID'])['Log_Length'].transform('mean')
     # Login/authentication burst gets low burst mean length, while PLC polling bursts get higher burst mean lengths. Fill NaN values with 0 for packets that don't belong to any burst.
-    df['Burst_Mean_Log_Len'] = payload_df['Burst_Mean_Log_Len']
-    df['Burst_Mean_Log_Len'] = df.groupby('Stream_ID')['Burst_Mean_Log_Len'].bfill().ffill().fillna(0)
+    df['Burst_Mean_Log_Length'] = payload_df['Burst_Mean_Log_Length']
+    df['Burst_Mean_Log_Length'] = payload_df['Burst_Mean_Log_Length'].reindex(df.index, fill_value=0.0)
 
     payload_df['Is_Initial_Burst'] = (payload_df['Burst_ID'] <= 1).astype(int)
     # Authentication bursts are usually the first bursts in a stream (immediately following TCP 3-way handshake), so we can use this feature to help identify authentication traffic.
@@ -161,23 +160,155 @@ def scan(data):
     df['Is_Initial_Burst'] = payload_df['Is_Initial_Burst']
     df['Is_Initial_Burst'] = df.groupby('Stream_ID')['Is_Initial_Burst'].ffill().fillna(1)
 
+    ## Burst flip rate and burst packet count to get HBDScan to focus on burst exchanges rather than isolated packet features ##
+    # Burst flip rate is the ratio of direction flips within a burst, which helps identify request-response patterns across the entire burst.
+    payload_df['Burst_Flip_Rate'] = payload_df.groupby(['Stream_ID', 'Burst_ID'])['Is_Flip'].transform('mean')
+    df['Burst_Flip_Rate'] = payload_df['Burst_Flip_Rate']
+    df['Burst_Flip_Rate'] = payload_df['Burst_Flip_Rate'].reindex(df.index, fill_value=0.0)
+
+    # Count the number of packets in each burst to help identify bursts that are too short to be meaningful for clustering.
+    payload_df['Burst_Packet_Count'] = payload_df.groupby(['Stream_ID', 'Burst_ID'])['Packet_Num'].transform('count')
+    df['Burst_Packet_Count'] = payload_df['Burst_Packet_Count'] 
+    df['Burst_Packet_Count'] = payload_df['Burst_Packet_Count'].reindex(df.index, fill_value=0)
+
     ## Calculate rolling IAT mean over a window of 4 packets ##
     # Log-scale IAT (in ms) to compress extreme idle spikes while preserving the order of magnitude for clustering
     df['Log_IAT'] = np.log1p(df['IAT'] * 1000)  # Convert seconds to milliseconds before log-scaling
     df['Rolling_Log_IAT'] = df.groupby('Stream_ID')['Log_IAT'].transform(
         lambda x: x.rolling(window=4, min_periods=1).mean()
     ).fillna(0)
+
+    ## Ratio of null (0x00) bytes in payload to total payload length (helps identify authentication traffic with masked hashes) ##
+    payload_df['Zero_Byte_Ratio'] = payload_df['Payload_Bytes'].apply(
+        lambda s: s.split(':').count('00') / len(s.split(':')) if isinstance(s, str) and s else 0.0
+    )
+    df['Zero_Byte_Ratio'] = payload_df['Zero_Byte_Ratio']
+    df['Zero_Byte_Ratio'] = payload_df['Zero_Byte_Ratio'].reindex(df.index, fill_value=-1.0)
+
+    ## Count repetition of payloads in a stream
+    # Extract Modbus Transaction ID (first 2 bytes of payload) and payload body
+    payload_str = df['Payload_Bytes'].fillna('')
+    df['Modbus_Transaction_ID'] = payload_str.str[:5]
+    df['Modbus_Payload_Body'] = payload_str.str[6:]
+    is_empty = df['Modbus_Payload_Body'] == ''
+
+    # Count how many times each Payload_Body appears in the same Stream_ID
+    rep_count = df.groupby(['Stream_ID', 'Modbus_Payload_Body'])[
+        'Packet_Num'
+    ].transform('count')
+    df['Payload_Body_Repetition'] = np.where(
+        is_empty, -1, rep_count
+    )  # Set empty payloads to -1 to avoid skewing the clustering
+
+    # Log-scale the repetition count so high-frequency polling bursts don't dominate the clustering
+    df['Log_Payload_Body_Repetition'] = np.where(
+        is_empty,
+        -1.0,
+        np.log1p(df['Payload_Body_Repetition']),
+    )
+
+    # Pair-level propagation (grouping Request and Response via Stream_ID and Modbus Transaction ID) to help identify request-response pairs in authentication traffic
+    # If either the request or response in a transaction is unique, both packets inherit minimum repetition count of the pair
+    pair_min = (
+        df[~is_empty]
+        .groupby(['Stream_ID', 'Modbus_Transaction_ID'])['Payload_Body_Repetition']
+        .transform('min')
+    )
+    df['Pair_Min_Repetition'] = pair_min.reindex(
+        df.index, fill_value=-1
+    )  # Set empty payloads to -1 to avoid skewing the clustering
+
+    df['Log_Pair_Min_Repetition'] = np.where(
+        is_empty,
+        -1.0,
+        np.log1p(df['Pair_Min_Repetition']),
+    )
+    ## Calculate Pair_Max_Log_Length across request-response pairs to help identify bursts with large payloads that are likely not authentication traffic
+    # Propagate the maximum Log_Length within each (Stream_ID, Modbus_Transaction_ID) pair to both the request and response packets
+    pair_max_log_length = (
+        df[~is_empty]
+        .groupby(['Stream_ID', 'Modbus_Transaction_ID'])['Log_Length']
+        .transform('max')
+    )
+
+    df['Pair_Max_Log_Length'] = pair_max_log_length.reindex(
+        df.index, fill_value=-1.0
+    )  # Set empty payloads to -1 to avoid skewing the clustering
+
+    ## Compute symmetric spread of Log_Length within each request-response pair
+    pair_min_log_length = (
+        df[~is_empty]
+        .groupby(['Stream_ID', 'Modbus_Transaction_ID'])['Log_Length']
+        .transform('min')
+    )
+    df['Pair_Log_Length_Spread'] = (pair_max_log_length - pair_min_log_length).reindex(
+        df.index, fill_value=-1.0
+    )
+
+    # Compress pair length spread
+    df['Log_Pair_Length_Spread'] = np.where(
+        is_empty,
+        -1.0,
+        np.log1p(df['Pair_Log_Length_Spread'])
+    )
+
+    ## Calculate Pair_Max_Zero_Byte_Ratio across request-response pairs to help identify bursts with high zero-byte ratios that are likely authentication traffic
+    pair_max_zero_byte_ratio = (
+        df[~is_empty]
+        .groupby(['Stream_ID', 'Modbus_Transaction_ID'])['Zero_Byte_Ratio']
+        .transform('max')
+    )
+    df['Pair_Max_Zero_Byte_Ratio'] = pair_max_zero_byte_ratio.reindex(
+        df.index, fill_value=-1.0
+    )  # Set empty payloads to -1 to avoid skewing the clustering
+
+    ## Compute Is_Unique_Payload flag so identical traffic across streams of different durations lands in the same cluster
+    df['Is_Unique_Payload'] = np.where(
+        (df['Payload_Body_Repetition'] == 1) & (df['Pair_Min_Repetition'] == 1),
+        1,
+        0,
+    )
+
+    ## Stream-normalized repetition ratio (better for streams with different durations) ##
+    stream_max_rep = df.groupby('Stream_ID')['Payload_Body_Repetition'].transform('max') # Prevent single-occurrence streams from inflating ratio to 1.0
+    df['Stream_Payload_Body_Repetition_Ratio'] = np.where(
+        is_empty,
+        -1.0,
+        np.where(stream_max_rep > 1, df['Payload_Body_Repetition'] / stream_max_rep, 0.0)
+    )
+
+    df.drop(
+        columns=['Modbus_Transaction_ID', 'Modbus_Payload_Body'], inplace=True
+    )  # Drop intermediate columns to keep the dataframe clean
+
+    ## 1. Deterministically label TCP control packets (SYN/ACK/FIN) as Cluster 0 ##
+    df['Cluster_Label'] = -1
+    control_mask = (df['Length'] == 0)
+    df.loc[control_mask, 'Cluster_Label'] = 0
+
+    ## 2. Cluster ONLY payload-carrying TCP packets ##
+    payload_mask = (df['Length'] > 0) & (df['Stream_ID'].str.startswith('tcp'))
     ## <TESTING SPACE> ##
 
     ## <TESTING>: Cluster on structural, directional, and burst features instead of just entropy
-    features_to_cluster = df[['Payload_Rolling_Flip_Ratio', 'Abs_Log_Length_Ratio', 'Is_Initial_Burst', 'Burst_Mean_Log_Len', 'Log_Length', 'Rolling_Log_IAT']]
+    # features_to_cluster = df[['Burst_Mean_Log_Length','Burst_Flip_Rate', 'Log_Length', 'Direction', 'Entropy', 'Zero_Byte_Ratio']]
+    features_to_cluster = df.loc[payload_mask, [
+        'Log_Pair_Length_Spread',
+        'Pair_Max_Log_Length',
+        'Log_Pair_Min_Repetition',
+        'Pair_Max_Zero_Byte_Ratio',
+        'Payload_Rolling_Flip_Ratio'
+    ]]
     scaled_features = scaler.fit_transform(features_to_cluster)
 
-    ## <TESTING> (HDBSCAN using min_cluster_size = 12 and min_samples = 4, and cluster_selection_method = 'eom') ##
-    # Using Excess of Mass (EOM) method for cluster selection to keep authentication messages together while separating out polling bursts and other traffic
+    ## <TESTING> (HDBSCAN using min_cluster_size = 4 and min_samples = 2, and cluster_selection_method = 'eom') ##
     # REVERT: clusterer = hdbscan.HDBSCAN(min_cluster_size=3, metric='euclidean')
-    clusterer = hdbscan.HDBSCAN(min_cluster_size=12, min_samples=4, metric='euclidean', cluster_selection_method='eom')
-    df['Cluster_Label'] = clusterer.fit_predict(scaled_features)
+    clusterer = hdbscan.HDBSCAN(min_cluster_size=6, min_samples=2, cluster_selection_method='eom', metric='manhattan', cluster_selection_epsilon=1.0)
+    # df['Cluster_Label'] = clusterer.fit_predict(scaled_features)
+    labels = clusterer.fit_predict(scaled_features)
+
+    # Offset payload clusters by +1 so 0 remains reserved for TCP Control
+    df.loc[payload_mask, 'Cluster_Label'] = np.where(labels == -1, -1, labels + 1)
 
     length_find(df)
 
